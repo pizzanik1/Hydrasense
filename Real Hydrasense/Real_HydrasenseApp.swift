@@ -2,13 +2,17 @@
 //  Real_HydrasenseApp.swift
 //  Real Hydrasense
 //
-//  Created by user292307 on 2/12/26.
-//
 
 import SwiftUI
 
 @main
 struct Real_HydrasenseApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
+    init() {
+        NotificationManager.shared.configure()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
