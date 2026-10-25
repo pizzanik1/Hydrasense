@@ -19,8 +19,13 @@ struct WatchVitalSample: Codable {
     }
 }
 
-final class WatchConnectivityManager: NSObject, WCSessionDelegate {
+final class WatchConnectivityManager: NSObject, ObservableObject, WCSessionDelegate {
     static let shared = WatchConnectivityManager()
+    @Published private(set) var riskScore: Int?
+    @Published private(set) var riskLevel = ""
+    @Published private(set) var scoreSampleDate: Date?
+    @Published private(set) var scoreSentAt: Date?
+    @Published private(set) var scoreIsSimulator = false
     private var queuedPayload: [String: Any]?
     private override init() { super.init() }
     func activate() {
@@ -50,10 +55,51 @@ final class WatchConnectivityManager: NSObject, WCSessionDelegate {
             session.transferUserInfo(message)
         }
     }
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
-        if error == nil { flushQueuedPayload() }
+
+    private func requestLatestRiskScoreIfReachable() {
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isReachable else { return }
+        session.sendMessage(["type": "riskScoreRequest"], replyHandler: nil) { error in
+            print("Could not request the latest Watch risk score:", error.localizedDescription)
+        }
     }
-    func sessionReachabilityDidChange(_ session: WCSession) { }
+
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        if error == nil {
+            flushQueuedPayload()
+            receiveRiskContext(session.receivedApplicationContext)
+            requestLatestRiskScoreIfReachable()
+        }
+    }
+    func sessionReachabilityDidChange(_ session: WCSession) {
+        requestLatestRiskScoreIfReachable()
+    }
+
+    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        receiveRiskContext(applicationContext)
+    }
+
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        receiveRiskContext(message)
+    }
+
+    private func receiveRiskContext(_ context: [String: Any]) {
+        guard context["type"] as? String == "riskScore" else { return }
+        let hasScore = context["hasScore"] as? Bool ?? false
+        let score = context["score"] as? Int
+        let level = context["riskLevel"] as? String ?? ""
+        let sampleDate = (context["sampleTimestamp"] as? TimeInterval).map { Date(timeIntervalSince1970: $0) }
+        let sentAt = (context["sentAt"] as? TimeInterval).map { Date(timeIntervalSince1970: $0) }
+        let isSimulator = context["isSimulator"] as? Bool ?? false
+
+        DispatchQueue.main.async {
+            self.riskScore = hasScore ? score : nil
+            self.riskLevel = hasScore ? level : ""
+            self.scoreSampleDate = hasScore ? sampleDate : nil
+            self.scoreSentAt = sentAt
+            self.scoreIsSimulator = isSimulator
+        }
+    }
 }
 
 @MainActor
@@ -130,6 +176,6 @@ final class WatchHealthManager: NSObject, ObservableObject {
             activeEnergyKcal: latest[.activeEnergyBurned]?.value
         )
         WatchConnectivityManager.shared.send(sample)
-        status = "Last sent \(Date(timeIntervalSince1970: sample.timestamp).formatted(date: .omitted, time: .shortened))"
+        status = "Last reading queued \(Date().formatted(date: .omitted, time: .shortened))"
     }
 }

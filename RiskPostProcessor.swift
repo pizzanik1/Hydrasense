@@ -165,9 +165,7 @@ struct RiskPostProcessor {
             else { level = .moderate }
         }
 
-        let details = (raw.details ?? "") + " | post:scoreEma=\(String(format: "%.1f", smoothedScore)) hrEma=\(String(format: "%.1f", hrS)) hrvEma=\(String(format: "%.1f", hrvS)) rhrEma=\(String(format: "%.1f", rhrS)) move=\(movementLikely)"
-
-        return HydrationRisk(score0to100: finalScore, level: level, details: details)
+        return HydrationRisk(score0to100: finalScore, level: level, details: raw.details)
     }
 }
 

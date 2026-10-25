@@ -13,7 +13,6 @@
 		B36F1EC12F5139A7009D3CC6 /* RiskPostProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B36F1EC02F513990009D3CC6 /* RiskPostProcessor.swift */; };
 		B36F1EC32F5143DF009D3CC6 /* ActivityContext.swift in Sources */ = {isa = PBXBuildFile; fileRef = B36F1EC22F5143D2009D3CC6 /* ActivityContext.swift */; };
 		B3F95D12307AF82E00BD074C /* PhoneConnectivityManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3F95D11307AF82E00BD074C /* PhoneConnectivityManager.swift */; };
-		B3F95D23307AF99800BD074C /* Hydrasense WatchOS Companion Watch App.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B3F95D19307AF99700BD074C /* Hydrasense Watch App Inactive Duplicate.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B3F95D37307B023000BD074C /* Hydrasense WatchOS Companion Watch App.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = B3F95D2D307B022F00BD074C /* Hydrasense WatchOS Companion Watch App.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		B3F95D3C307B062100BD074C /* WatchHealthScaffold.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3F95D13307AF83F00BD074C /* WatchHealthScaffold.swift */; };
 		B3FB68DE2F45241000B97435 /* DataLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3FB68DD2F45240100B97435 /* DataLogger.swift */; };
@@ -52,13 +51,6 @@
 			remoteGlobalIDString = 456118202F3EBBC400560F86;
 			remoteInfo = "Real Hydrasense";
 		};
-		B3F95D21307AF99800BD074C /* PBXContainerItemProxy */ = {
-			isa = PBXContainerItemProxy;
-			containerPortal = 456118192F3EBBC400560F86 /* Project object */;
-			proxyType = 1;
-			remoteGlobalIDString = B3F95D18307AF99700BD074C;
-			remoteInfo = "Hydrasense Watch App Inactive Duplicate";
-		};
 		B3F95D35307B023000BD074C /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
 			containerPortal = 456118192F3EBBC400560F86 /* Project object */;
@@ -76,7 +68,6 @@
 			dstSubfolderSpec = 16;
 			files = (
 				B3F95D37307B023000BD074C /* Hydrasense WatchOS Companion Watch App.app in Embed Watch Content */,
-
 			);
 			name = "Embed Watch Content";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -88,6 +79,7 @@
 		456118212F3EBBC400560F86 /* Real Hydrasense.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "Real Hydrasense.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		456118312F3EBBC500560F86 /* Real HydrasenseTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "Real HydrasenseTests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
 		4561183B2F3EBBC500560F86 /* Real HydrasenseUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = "Real HydrasenseUITests.xctest"; sourceTree = BUILT_PRODUCTS_DIR; };
+		B35380A8308E663E0088A816 /* Real Hydrasense.xcodeproj */ = {isa = PBXFileReference; lastKnownFileType = "wrapper.pb-project"; path = "Real Hydrasense.xcodeproj"; sourceTree = SOURCE_ROOT; };
 		B36F1EBB2F4F77C2009D3CC6 /* BackgroundTaskManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackgroundTaskManager.swift; sourceTree = "<group>"; };
 		B36F1EBE2F4FCD53009D3CC6 /* NotificationManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationManager.swift; sourceTree = "<group>"; };
 		B36F1EC02F513990009D3CC6 /* RiskPostProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RiskPostProcessor.swift; sourceTree = "<group>"; };
@@ -185,6 +177,7 @@
 				B3F95D13307AF83F00BD074C /* WatchHealthScaffold.swift */,
 				B3F95D2E307B022F00BD074C /* Hydrasense WatchOS Companion Watch App */,
 				456118222F3EBBC400560F86 /* Products */,
+				B35380A8308E663E0088A816 /* Real Hydrasense.xcodeproj */,
 			);
 			sourceTree = "<group>";
 		};
@@ -197,6 +190,11 @@
 				B3F95D19307AF99700BD074C /* Hydrasense Watch App Inactive Duplicate.app */,
 				B3F95D2D307B022F00BD074C /* Hydrasense WatchOS Companion Watch App.app */,
 			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		B35380A9308E663E0088A816 /* Products */ = {
+			isa = PBXGroup;
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -216,7 +214,6 @@
 				B36F1EBD2F4F7D5F009D3CC6 /* PBXBuildRule */,
 			);
 			dependencies = (
-
 				B3F95D36307B023000BD074C /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
@@ -357,6 +354,12 @@
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 456118222F3EBBC400560F86 /* Products */;
 			projectDirPath = "";
+			projectReferences = (
+				{
+					ProductGroup = B35380A9308E663E0088A816 /* Products */;
+					ProjectRef = B35380A8308E663E0088A816 /* Real Hydrasense.xcodeproj */;
+				},
+			);
 			projectRoot = "";
 			targets = (
 				456118202F3EBBC400560F86 /* Real Hydrasense */,
@@ -466,11 +469,6 @@
 			isa = PBXTargetDependency;
 			target = 456118202F3EBBC400560F86 /* Real Hydrasense */;
 			targetProxy = 4561183C2F3EBBC500560F86 /* PBXContainerItemProxy */;
-		};
-		B3F95D22307AF99800BD074C /* PBXTargetDependency */ = {
-			isa = PBXTargetDependency;
-			target = B3F95D18307AF99700BD074C /* Hydrasense Watch App Inactive Duplicate */;
-			targetProxy = B3F95D21307AF99800BD074C /* PBXContainerItemProxy */;
 		};
 		B3F95D36307B023000BD074C /* PBXTargetDependency */ = {
 			isa = PBXTargetDependency;
