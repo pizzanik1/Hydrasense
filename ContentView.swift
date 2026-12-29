@@ -1,8 +1,8 @@
 //
 //  ContentView.swift
-//  Real Hydrasense
+//  Hydrasense
 //
-//  Created by user292307 on 2/12/26.
+//  Created by Nikhil Kosanam on 2/12/26.
 //
 
 import SwiftUI
@@ -165,7 +165,7 @@ class HealthKitManager: NSObject, ObservableObject {
             print("HK Observer query executing (after bg delivery)")
         }
     }
-    
+
     /// Stops the heart rate observer query if running.
     func stopHeartRateObserver() {
         if let query = hrObserverQuery {
@@ -179,19 +179,15 @@ class HealthKitManager: NSObject, ObservableObject {
             let heartRateType = HKQuantityType.quantityType(forIdentifier: .heartRate)!
             let restingHeartRateType = HKQuantityType.quantityType(forIdentifier: .restingHeartRate)!
             let hrvType = HKQuantityType.quantityType(forIdentifier: .heartRateVariabilitySDNN)!
-            let respRateType = HKQuantityType.quantityType(forIdentifier: .respiratoryRate)!
             let stepCountType = HKQuantityType.quantityType(forIdentifier: .stepCount)!
             let activeEnergyType = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned)!
-            let bodyMassType = HKQuantityType.quantityType(forIdentifier: .bodyMass)!
 
             let typesToRead: Set<HKObjectType> = [
                 heartRateType,
                 restingHeartRateType,
                 hrvType,
-                respRateType,
                 stepCountType,
-                activeEnergyType,
-                bodyMassType
+                activeEnergyType
             ]
 
             healthStore.requestAuthorization(toShare: nil, read: typesToRead) { success, error in
@@ -641,13 +637,7 @@ class HealthKitManager: NSObject, ObservableObject {
                               let hrv = hrvDailyMS[day],
                               let rhr = rhrDaily[day] else { continue }
 
-                        let sample = VitalSample(
-                            timestamp: day,
-                            heartRateBPM: hr,
-                            hrvMS: hrv,
-                            restingHeartRateBPM: rhr
-                        )
-                        baseline.add(sample: sample)
+                        baseline.addDailyObservation(day: day, hr: hr, hrv: hrv, rhr: rhr)
                         daysUsed += 1
                     }
 
@@ -685,6 +675,9 @@ class HealthKitManager: NSObject, ObservableObject {
 
             var out: [Date: Double] = [:]
             results.enumerateStatistics(from: start, to: end) { stats, _ in
+                // Build from completed calendar days; today's partial average
+                // will be gathered by the live daily accumulator.
+                guard !Calendar.current.isDate(stats.startDate, inSameDayAs: end) else { return }
                 if let q = stats.averageQuantity() {
                     let day = Calendar.current.startOfDay(for: stats.startDate)
                     out[day] = q.doubleValue(for: unit)
@@ -805,32 +798,6 @@ struct ScoreHistoryEntry: Codable, Identifiable {
     }
 }
 
-private enum HistoryRange: String, CaseIterable, Identifiable {
-    case oneWeek = "1 Week"
-    case oneMonth = "1 Month"
-    case twoMonths = "2 Months"
-    case sixMonths = "6 Months"
-    case allTime = "All History"
-
-    var id: String { rawValue }
-
-    func includes(_ date: Date, relativeTo now: Date = Date()) -> Bool {
-        guard self != .allTime else { return true }
-
-        let calendar = Calendar.current
-        let components: DateComponents
-        switch self {
-        case .oneWeek: components = DateComponents(day: -7)
-        case .oneMonth: components = DateComponents(month: -1)
-        case .twoMonths: components = DateComponents(month: -2)
-        case .sixMonths: components = DateComponents(month: -6)
-        case .allTime: return true
-        }
-
-        return date >= (calendar.date(byAdding: components, to: now) ?? .distantPast)
-    }
-}
-
 private struct DisplayScoreHistoryEntry: Identifiable {
     let id: UUID
     let score: Double
@@ -877,7 +844,6 @@ struct ContentView: View {
     @State private var lastSimTap: Date = .distantPast
     @State private var skipMLOnce = false
     @State private var bgTask: UIBackgroundTaskIdentifier = .invalid
-    @State private var uiNow: Date = Date()
     @State private var debugTraceLines: [String] = []
     @State private var pollCount: Int = 0
     @State private var lastPollFiredAt: Date?
@@ -887,7 +853,9 @@ struct ContentView: View {
     @State private var selectedTab: Int = 0
     @State private var showingCurrentDetails = false
     @State private var allScoreHistory: [ScoreHistoryEntry] = []
-    @AppStorage("hydrasense.historyRange") private var historyRangeRawValue = HistoryRange.twoMonths.rawValue
+    @State private var isBackfillInProgress = false
+    @AppStorage("hydrasense.setupCompleted") private var setupCompleted = false
+    @AppStorage("hydrasense.reportedIllnessOrStress") private var reportedIllnessOrStress = false
     @AppStorage("hydrasense.aggregationLevel") private var aggregationLevelRawValue = AggregationLevel.weekly.rawValue
     @AppStorage("hydrasense.aggregationDefaultUpdated") private var aggregationDefaultUpdated = false
 
@@ -896,8 +864,7 @@ struct ContentView: View {
     }
     @Environment(\.scenePhase) private var scenePhase
 
-    private let uiTimer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
-    /// Same run-loop mode as `uiTimer` (proven to fire while this view is visible).
+    /// Foreground fallback poll while HealthKit monitoring is active.
     private let healthPollTimer = Timer.publish(every: 20, on: .main, in: .common).autoconnect()
 
     let scorer = HydrationRiskScorer()
@@ -905,10 +872,6 @@ struct ContentView: View {
 
     private var currentScoreHistory: [Int] {
         useSimulator ? simulatorScoreHistory : realScoreHistory
-    }
-
-    private var historyRange: HistoryRange {
-        HistoryRange(rawValue: historyRangeRawValue) ?? .twoMonths
     }
 
     // MARK: - Score History Persistence
@@ -928,9 +891,14 @@ struct ContentView: View {
 
     // MARK: - Historical Backfill
     private func backfillRiskScoreHistory() {
+        guard !isBackfillInProgress else { return }
         let daysBack = 14
         let endDate = Date()
         guard let startDate = Calendar.current.date(byAdding: .day, value: -daysBack, to: endDate) else { return }
+        isBackfillInProgress = true
+        let existingDates = allScoreHistory.map(\.date).sorted()
+        let baselineSnapshot = baseline
+        let riskScorer = scorer
         let group = DispatchGroup()
         var hrSamples: [HKQuantitySample] = []
         var hrvSamples: [HKQuantitySample] = []
@@ -968,14 +936,52 @@ struct ContentView: View {
             print("[Backfill] RHR samples found: \(rhrSamples.count)")
             group.leave()
         })
-        group.notify(queue: .main) {
-            var added = 0
-            let scoredTimestamps: Set<Date> = Set(allScoreHistory.map { $0.date })
+        group.notify(queue: .global(qos: .utility)) {
+            let hrvDates = hrvSamples.map(\.endDate)
+            let rhrDates = rhrSamples.map(\.endDate)
+
+            func insertionIndex(for date: Date, in dates: [Date]) -> Int {
+                var lower = 0
+                var upper = dates.count
+                while lower < upper {
+                    let middle = (lower + upper) / 2
+                    if dates[middle] < date {
+                        lower = middle + 1
+                    } else {
+                        upper = middle
+                    }
+                }
+                return lower
+            }
+
+            func hasNearbyDate(_ date: Date, in dates: [Date]) -> Bool {
+                let index = insertionIndex(for: date, in: dates)
+                if index < dates.count, abs(dates[index].timeIntervalSince(date)) < 30 { return true }
+                if index > 0, abs(dates[index - 1].timeIntervalSince(date)) < 30 { return true }
+                return false
+            }
+
+            func nearestSample(to date: Date, in samples: [HKQuantitySample], dates: [Date]) -> HKQuantitySample? {
+                let index = insertionIndex(for: date, in: dates)
+                let before = index > 0 ? samples[index - 1] : nil
+                let after = index < samples.count ? samples[index] : nil
+                switch (before, after) {
+                case let (before?, after?):
+                    return abs(before.endDate.timeIntervalSince(date)) <= abs(after.endDate.timeIntervalSince(date)) ? before : after
+                case let (before?, nil): return before
+                case let (nil, after?): return after
+                default: return nil
+                }
+            }
+
+            var additions: [ScoreHistoryEntry] = []
+            var historicalBaseline = baselineSnapshot
+            historicalBaseline.resetRiskAdaptation()
             for hr in hrSamples {
                 let hrDate = hr.endDate
-                guard !scoredTimestamps.contains(where: { abs($0.timeIntervalSince(hrDate)) < 30 }) else { continue }
-                let hrv = hrvSamples.min(by: { abs($0.endDate.timeIntervalSince(hrDate)) < abs($1.endDate.timeIntervalSince(hrDate)) })
-                let rhr = rhrSamples.min(by: { abs($0.endDate.timeIntervalSince(hrDate)) < abs($1.endDate.timeIntervalSince(hrDate)) })
+                guard !hasNearbyDate(hrDate, in: existingDates) else { continue }
+                let hrv = nearestSample(to: hrDate, in: hrvSamples, dates: hrvDates)
+                let rhr = nearestSample(to: hrDate, in: rhrSamples, dates: rhrDates)
                 let hrvVal = hrv?.quantity.doubleValue(for: HKUnit.second()) ?? 0.0
                 let rhrVal = rhr?.quantity.doubleValue(for: HKUnit(from: "count/min")) ?? 0.0
                 let sample = VitalSample(
@@ -984,17 +990,28 @@ struct ContentView: View {
                     hrvMS: hrvVal * 1000.0,
                     restingHeartRateBPM: rhrVal
                 )
-                let baseRisk = scorer.score(sample: sample, baseline: baseline, includeDetails: false)
-                let blended = blendedScore(zScore: baseRisk.score0to100, mlOffProb: nil)
+                let baseRisk = riskScorer.score(sample: sample, baseline: historicalBaseline, includeDetails: false)
+                historicalBaseline.recordMathScore(baseRisk.score0to100, on: hrDate)
+                let blended = baseRisk.score0to100
                 let riskLevel = blended < 35 ? HydrationRiskLevel.low : (blended < 70 ? .moderate : .high)
-                let entry = ScoreHistoryEntry(score: blended, date: hrDate, riskLevel: riskLevel)
-                allScoreHistory.append(entry)
-                added += 1
+                additions.append(ScoreHistoryEntry(score: blended, date: hrDate, riskLevel: riskLevel))
             }
-            allScoreHistory.sort { $0.date < $1.date }
-            saveScoreHistory()
-            print("[Backfill] History entries added: \(added)")
-            print("[Backfill] Total history entries: \(allScoreHistory.count)")
+
+            DispatchQueue.main.async {
+                var currentDates = allScoreHistory.map(\.date).sorted()
+                var added = 0
+                for entry in additions where !hasNearbyDate(entry.date, in: currentDates) {
+                    let index = insertionIndex(for: entry.date, in: currentDates)
+                    currentDates.insert(entry.date, at: index)
+                    allScoreHistory.append(entry)
+                    added += 1
+                }
+                allScoreHistory.sort { $0.date < $1.date }
+                saveScoreHistory()
+                isBackfillInProgress = false
+                print("[Backfill] History entries added: \(added)")
+                print("[Backfill] Total history entries: \(allScoreHistory.count)")
+            }
         }
     }
 
@@ -1042,25 +1059,28 @@ struct ContentView: View {
             debugMLText = mlOffProb == nil ? "ML: nil" : String(format: "ML: %.3f", mlOffProb!)
         }
 
-        baseline.add(sample: sample)
-        if baseline.hr.n % 10 == 0 {
-            BaselineStore.shared.saveBaseline(baseline)
-        }
+        baseline.setIllnessOrStressReported(reportedIllnessOrStress, on: sample.timestamp)
         baselineStartDate = BaselineStore.shared.saveStartDateIfNeeded()
 
         guard baselineComplete() else {
+            baseline.add(sample: sample)
+            BaselineStore.shared.saveBaseline(baseline)
             latestRisk = nil
             PhoneConnectivityManager.shared.clearRiskScore(isSimulator: useSimulator)
-            statusText = "Baseline building… Day \(baselineDay())/14"
+            statusText = "Building baseline… \(baselineDay())/10 valid days"
             return
         }
 
-        let baseRisk = scorer.score(sample: sample, baseline: baseline, includeDetails: false)
+        let baseRisk = scorer.score(sample: sample, baseline: baseline, activity: activity, includeDetails: false)
+        baseline.recordMathScore(baseRisk.score0to100, on: sample.timestamp)
+        baseline.add(sample: sample)
+        BaselineStore.shared.saveBaseline(baseline)
 
-        var final = blendedScore(zScore: baseRisk.score0to100, mlOffProb: mlOffProb)
-        if let ctx = activity, ctx.isActive, final < 80 {
-            final = min(final, 65)
-        }
+        let final = blendedScore(
+            zScore: baseRisk.score0to100,
+            mlOffProb: mlOffProb,
+            activity: activity
+        )
 
         let blendedRisk = HydrationRisk(
             score0to100: final,
@@ -1273,30 +1293,24 @@ struct ContentView: View {
                 pollCount = liveDisplay.pollCount
                 lastPollFiredAt = liveDisplay.lastRefreshAt
 
-                // Update UI immediately from vitals — do not block on activity (can hang).
+                // Refresh activity before scoring so the same reading uses current steps/kcal.
                 lastRefreshTime = Date()
                 lastHRDate = sample.timestamp
                 lastSeenHRDate = sample.timestamp
-                if sampleAgeSec > 120 {
-                    statusText = "Refreshed • HR \(Int(sample.heartRateBPM))"
-                } else {
-                    let activityLabel = lastActivity?.summary ?? "activity pending"
-                    statusText = "Refreshed • HR \(Int(sample.heartRateBPM)) • \(activityLabel)"
-                }
                 HealthDataLogger.shared.updateLatest(sample: sample)
-                scoreAndMaybeNotify(sample: sample, activity: lastActivity)
-
-                if localBGTask != .invalid {
-                    print("BG TASK END (fg refresh)")
-                    UIApplication.shared.endBackgroundTask(localBGTask)
-                    localBGTask = .invalid
-                }
-
                 healthKitManager.fetchActivityContext(lastMinutes: 10) { ctx in
                     Task { @MainActor in
                         lastActivity = ctx
                         if sampleAgeSec <= 120 {
                             statusText = "Refreshed • HR \(Int(sample.heartRateBPM)) • \(ctx.summary)"
+                        } else {
+                            statusText = "Refreshed • HR \(Int(sample.heartRateBPM))"
+                        }
+                        scoreAndMaybeNotify(sample: sample, activity: ctx)
+                        if localBGTask != .invalid {
+                            print("BG TASK END (fg refresh)")
+                            UIApplication.shared.endBackgroundTask(localBGTask)
+                            localBGTask = .invalid
                         }
                     }
                 }
@@ -1540,7 +1554,7 @@ struct ContentView: View {
     }
 
     private func baselineProgress() -> Double {
-        Double(baselineDay()) / 14.0
+        min(Double(baselineDay()) / 10.0, 1.0)
     }
 
     private func riskColor(for level: HydrationRiskLevel) -> Color {
@@ -1556,22 +1570,22 @@ struct ContentView: View {
         return Date().timeIntervalSince(last) > 60 * 30
     }
 
-    private func blendedScore(zScore: Int, mlOffProb: Double?) -> Int {
+    private func blendedScore(zScore: Int, mlOffProb: Double?, activity: ActivityContext? = nil) -> Int {
         guard let p = mlOffProb else { return zScore }
-        let blended = (0.65 * Double(zScore)) + (0.35 * (p * 100.0))
+        // The model only receives HR/HRV/RHR. Reduce its influence when recent
+        // movement or energy expenditure suggests HR may reflect exertion.
+        let modelWeight = 0.35 * (1.0 - 0.60 * (activity?.exertionLevel ?? 0))
+        let scoreWeight = 1.0 - modelWeight
+        let blended = (scoreWeight * Double(zScore)) + (modelWeight * (p * 100.0))
         return Int(blended.rounded())
     }
 
     private func baselineDay() -> Int {
-        guard let start = baselineStartDate else { return 0 }
-        let days = Calendar.current.dateComponents([.day], from: start, to: Date()).day ?? 0
-        return min(max(days, 0), 14)
+        baseline.validShortTermDayCount(asOf: Date())
     }
 
     private func baselineComplete() -> Bool {
-        guard let start = baselineStartDate else { return false }
-        let days = Calendar.current.dateComponents([.day], from: start, to: Date()).day ?? 0
-        return days >= 14
+        baseline.isReady || baseline.validShortTermDayCount(asOf: Date()) >= 10
     }
 
     private func isValidForML(_ s: VitalSample) -> Bool {
@@ -1608,6 +1622,7 @@ struct ContentView: View {
         if isWorking { return }
         isWorking = true
 
+        baseline.setIllnessOrStressReported(reportedIllnessOrStress, on: now)
         let baselineSnapshot = baseline
 
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1624,6 +1639,9 @@ struct ContentView: View {
             let explanation = simulatedExplanation(for: sample, using: baselineSnapshot)
 
             DispatchQueue.main.async {
+                baseline.recordMathScore(baseRisk.score0to100, on: sample.timestamp)
+                baseline.add(sample: sample)
+                BaselineStore.shared.saveBaseline(baseline)
                 mlOffProb = mlProb
                 debugMLText = mlProb == nil ? "ML: nil" : String(format: "ML: %.3f", mlProb!)
                 latestRisk = improved
@@ -1707,250 +1725,269 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             VStack {
-                if selectedTab == 0 {
-                    ScrollView {
-                        VStack(spacing: 14) {
+                if setupCompleted {
+                    if selectedTab == 0 {
+                        ScrollView {
+                            VStack(spacing: 14) {
 
-                            Card(nil) {
-                                VStack(spacing: 10) {
-                                    HStack {
-                                        Text("Risk Score")
-                                            .font(.headline)
-                                        Spacer()
-                                        Button {
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                showingCurrentDetails.toggle()
+                                Card(nil) {
+                                    VStack(spacing: 10) {
+                                        HStack {
+                                            Text("Risk Score")
+                                                .font(.headline)
+                                            Spacer()
+                                            Button {
+                                                withAnimation(.easeInOut(duration: 0.22)) {
+                                                    showingCurrentDetails.toggle()
+                                                }
+                                            } label: {
+                                                Label(showingCurrentDetails ? "Hide Details" : "Details", systemImage: showingCurrentDetails ? "chevron.up.circle" : "info.circle")
+                                                    .font(.caption.weight(.semibold))
                                             }
-                                        } label: {
-                                            Label(showingCurrentDetails ? "Hide Details" : "Details", systemImage: showingCurrentDetails ? "chevron.up.circle" : "info.circle")
-                                                .font(.caption.weight(.semibold))
+                                            .buttonStyle(.bordered)
+                                            .tint(.blue)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .tint(.blue)
-                                    }
 
-                                    if let risk = latestRisk {
-                                        RiskBadge(level: risk.level, score: risk.score0to100)
-                                        if useSimulator, let explanation = simExplanation {
-                                            Text(explanation)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
+                                        if let risk = latestRisk {
+                                            RiskBadge(level: risk.level, score: risk.score0to100)
+                                            if useSimulator, let explanation = simExplanation {
+                                                Text(explanation)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            if let details = risk.details {
+                                                Text(details)
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                    .lineLimit(2)
+                                            }
+                                        } else {
+                                            HStack(spacing: 12) {
+                                                Image(systemName: "chart.pie")
+                                                    .font(.title2)
+                                                    .foregroundStyle(.secondary)
+                                                Text("A risk score will appear after your next reading.")
+                                                    .font(.subheadline)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .padding(.vertical, 4)
                                         }
-                                        if let details = risk.details {
-                                            Text(details)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(2)
+                                    }
+                                }
+
+                                if !currentScoreHistory.isEmpty {
+                                    Card("Score Trend") {
+                                        Chart {
+                                            ForEach(Array(currentScoreHistory.enumerated()), id: \.offset) { index, score in
+                                                LineMark(
+                                                    x: .value("Reading", index + 1),
+                                                    y: .value("Score", score)
+                                                )
+                                            }
                                         }
-                                    } else {
+                                        .chartXAxisLabel("Reading")
+                                        .frame(height: 140)
+                                    }
+                                }
+
+                                if showingCurrentDetails {
+                                    Card("Current Details") {
+                                        VStack(spacing: 9) {
+                                            currentDetailRow("Status", statusText)
+                                            currentDetailRow("Baseline days", "\(baselineDay()) valid short-term days · β=\(String(format: "%.2f", baseline.beta))")
+                                            currentDetailRow("ML probability", mlOffProb.map { String(format: "%.3f", $0) } ?? "Unavailable")
+                                            if !debugMLText.isEmpty {
+                                                currentDetailRow("ML", debugMLText)
+                                            }
+                                            currentDetailRow("Last poll", lastPollFiredAt.map { "\($0.formatted(date: .omitted, time: .shortened)) · \(pollCount) polls" } ?? "Not yet")
+                                            currentDetailRow("Last refresh", lastRefreshTime?.formatted(date: .omitted, time: .shortened) ?? "Not yet")
+                                            currentDetailRow("Last score", lastCheckTime?.formatted(date: .omitted, time: .shortened) ?? "Not yet")
+                                        }
+                                    }
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
+                                }
+
+                                Card("Monitoring") {
+                                    VStack(spacing: 12) {
                                         HStack(spacing: 12) {
-                                            Image(systemName: "chart.pie")
-                                                .font(.title2)
-                                                .foregroundStyle(.secondary)
-                                            Text("A risk score will appear after your next reading.")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .padding(.vertical, 4)
-                                    }
-                                }
-                            }
-
-                            if !currentScoreHistory.isEmpty {
-                                Card("Score Trend") {
-                                    Chart {
-                                        ForEach(Array(currentScoreHistory.enumerated()), id: \.offset) { index, score in
-                                            LineMark(
-                                                x: .value("Reading", index + 1),
-                                                y: .value("Score", score)
-                                            )
-                                        }
-                                    }
-                                    .chartXAxisLabel("Reading")
-                                    .frame(height: 140)
-                                }
-                            }
-
-                            if showingCurrentDetails {
-                                Card("Current Details") {
-                                    VStack(spacing: 9) {
-                                        currentDetailRow("Status", statusText)
-                                        currentDetailRow("Baseline samples", "n=\(baseline.hr.n) · Day \(baselineDay())/14")
-                                        currentDetailRow("ML probability", mlOffProb.map { String(format: "%.3f", $0) } ?? "Unavailable")
-                                        if !debugMLText.isEmpty {
-                                            currentDetailRow("ML", debugMLText)
-                                        }
-                                        currentDetailRow("Last poll", lastPollFiredAt.map { "\($0.formatted(date: .omitted, time: .shortened)) · \(pollCount) polls" } ?? "Not yet")
-                                        currentDetailRow("Last refresh", lastRefreshTime?.formatted(date: .omitted, time: .shortened) ?? "Not yet")
-                                        currentDetailRow("Last score", lastCheckTime?.formatted(date: .omitted, time: .shortened) ?? "Not yet")
-                                    }
-                                }
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                            }
-
-                            Card("Monitoring") {
-                                VStack(spacing: 12) {
-                                    HStack(spacing: 12) {
-                                        Button(isMonitoringActive ? "Monitoring: ON" : "Start Monitoring") {
-                                            if !useSimulator {
-                                                isMonitoringActive = true
-                                                pollCount = 0
-                                                lastPollFiredAt = nil
-                                                Task { @MainActor in
-                                                    performPollTick(restartHealthKitStream: true)
+                                            Button(isMonitoringActive ? "Monitoring: ON" : "Start Monitoring") {
+                                                if !useSimulator {
+                                                    healthKitManager.requestAuthorization { success in
+                                                        guard success else {
+                                                            statusText = "HealthKit is unavailable or authorization could not be requested."
+                                                            return
+                                                        }
+                                                        isMonitoringActive = true
+                                                        pollCount = 0
+                                                        lastPollFiredAt = nil
+                                                        performPollTick(restartHealthKitStream: true)
+                                                    }
                                                 }
                                             }
-                                        }
-                                        .buttonStyle(PrimaryButtonStyle())
-                                        .disabled(useSimulator)
+                                            .buttonStyle(PrimaryButtonStyle())
+                                            .disabled(useSimulator)
 
-                                        Button("Stop") {
-                                            isMonitoringActive = false
-                                            stopLiveStream()
+                                            Button("Stop") {
+                                                isMonitoringActive = false
+                                                stopLiveStream()
+                                            }
+                                            .buttonStyle(SecondaryButtonStyle(tint: .red))
+                                            .disabled(!isMonitoringActive)
                                         }
-                                        .buttonStyle(SecondaryButtonStyle(tint: .red))
-                                        .disabled(!isMonitoringActive)
-                                    }
 
-                                    HStack(spacing: 10) {
-                                        Circle()
-                                            .fill(isMonitoringActive ? Color.green : Color.gray)
-                                            .frame(width: 10, height: 10)
-                                        Text(isMonitoringActive ? "Live Monitoring Active" : "Monitoring Off")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                        if let t = lastRefreshTime {
-                                            Text("Refreshed: \(t.formatted(date: .omitted, time: .shortened))")
+                                        HStack(spacing: 10) {
+                                            Circle()
+                                                .fill(isMonitoringActive ? Color.green : Color.gray)
+                                                .frame(width: 10, height: 10)
+                                            Text(isMonitoringActive ? "Live Monitoring Active" : "Monitoring Off")
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
+                                            if let t = lastRefreshTime {
+                                                Text("Refreshed: \(t.formatted(date: .omitted, time: .shortened))")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+
+                                        if let lastPollFiredAt, isMonitoringActive && !useSimulator {
+                                            Text("Last poll: \(lastPollFiredAt.formatted(date: .omitted, time: .shortened)) • Polls: \(pollCount)")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+
+                                    }
+                                }
+
+                                Divider()
+
+                                if useSimulator {
+                                    Button("Build Baseline (Simulated)") {
+                                        baseline = HydrationBaseline()
+                                        for offset in (1...14).reversed() {
+                                            let day = Calendar.current.date(byAdding: .day, value: -offset, to: Date()) ?? Date()
+                                            let sample = simulator.next(mode: .hydrated)
+                                            baseline.addDailyObservation(day: day, hr: sample.heartRateBPM, hrv: sample.hrvMS, rhr: sample.restingHeartRateBPM)
+                                        }
+                                        latestRisk = nil
+                                        PhoneConnectivityManager.shared.clearRiskScore(isSimulator: true)
+                                        statusText = "Baseline built"
+                                    }
+
+                                    Button(isWorking ? "Working..." : "Simulate Hydrated Reading") {
+                                        runSim(mode: .hydrated)
+                                    }
+                                    .disabled(isWorking)
+
+                                    Button(isWorking ? "Working..." : "Simulate Dehydration-Like Reading") {
+                                        runSim(mode: .dehydrationLike)
+                                    }
+                                    .disabled(isWorking)
+
+                                } else {
+                                }
+
+                                if !useSimulator {
+                                    Card("Health Metrics") {
+                                        VStack(alignment: .leading, spacing: 12) {
+                                            Text("Latest readings compared with your personal baseline")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
+                                                healthMetricCard(title: "Heart Rate", symbol: "heart.fill", value: heartRate, unit: "bpm", baselineValue: baseline.mean(for: "hr"), tint: .pink, decimals: 0)
+                                                healthMetricCard(title: "HRV", symbol: "waveform.path.ecg", value: hrv, unit: "ms", baselineValue: baseline.mean(for: "hrv"), tint: .blue, decimals: 1)
+                                                healthMetricCard(title: "Resting HR", symbol: "heart.text.square.fill", value: restingHeartRate, unit: "bpm", baselineValue: baseline.mean(for: "rhr"), tint: .orange, decimals: 0)
+                                                activityMetricCard(lastActivity)
+                                            }
                                         }
                                     }
-
-                                    if let lastPollFiredAt, isMonitoringActive && !useSimulator {
-                                        Text("Last poll: \(lastPollFiredAt.formatted(date: .omitted, time: .shortened)) • Polls: \(pollCount)")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                }
-                            }
-
-                            Divider()
-
-                            if useSimulator {
-                                Button("Build Baseline (Simulated)") {
-                                    baseline = HydrationBaseline()
-                                    for _ in 0..<200 {
-                                        let sample = simulator.next(mode: .hydrated)
-                                        baseline.add(sample: sample)
-                                    }
-                                    latestRisk = nil
-                                    PhoneConnectivityManager.shared.clearRiskScore(isSimulator: true)
-                                    statusText = "Baseline built"
                                 }
 
-                                Button(isWorking ? "Working..." : "Simulate Hydrated Reading") {
-                                    runSim(mode: .hydrated)
-                                }
-                                .disabled(isWorking)
-
-                                Button(isWorking ? "Working..." : "Simulate Dehydration-Like Reading") {
-                                    runSim(mode: .dehydrationLike)
-                                }
-                                .disabled(isWorking)
-
-                            } else {
-                            }
-
-                            if !useSimulator {
-                                Card("Health Metrics") {
-                                    VStack(alignment: .leading, spacing: 12) {
-                                        Text("Latest readings compared with your personal baseline")
+                                Card("Baseline") {
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text("\(baselineDay()) / 10 valid days in the 14-day window")
+                                            .font(.subheadline.weight(.semibold))
+                                        ProgressView(value: baselineProgress())
+                                            .tint(.blue)
+                                        Text(baselineComplete() ? "Personal baseline ready" : "Building short-term baseline; long-term baseline is used when available…")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
-                                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 145), spacing: 10)], spacing: 10) {
-                                            healthMetricCard(title: "Heart Rate", symbol: "heart.fill", value: heartRate, unit: "bpm", baselineValue: baseline.hr.n > 0 ? baseline.hr.mean : nil, tint: .pink, decimals: 0)
-                                            healthMetricCard(title: "HRV", symbol: "waveform.path.ecg", value: hrv, unit: "ms", baselineValue: baseline.hrv.n > 0 ? baseline.hrv.mean : nil, tint: .blue, decimals: 1)
-                                            healthMetricCard(title: "Resting HR", symbol: "heart.text.square.fill", value: restingHeartRate, unit: "bpm", baselineValue: baseline.rhr.n > 0 ? baseline.rhr.mean : nil, tint: .orange, decimals: 0)
-                                            activityMetricCard(lastActivity)
-                                        }
                                     }
                                 }
                             }
-
-                            Card("Baseline") {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text("Day \(baselineDay()) / 14")
-                                        .font(.subheadline.weight(.semibold))
-                                    ProgressView(value: baselineProgress())
-                                        .tint(.blue)
-                                    Text(baselineComplete() ? "Baseline complete " : "Building baseline for personalization…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
+                            .padding(.horizontal, 16)
+                            .padding(.top, 68)
+                            .padding(.bottom, 28)
+                            .frame(maxWidth: .infinity)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.top, 68)
-                        .padding(.bottom, 28)
-                        .frame(maxWidth: .infinity)
+                    } else {
+                        HistoryView(entries: allScoreHistory, aggregationLevel: aggregationLevel)
                     }
                 } else {
-                    HistoryView(entries: allScoreHistory, range: historyRange, aggregationLevel: aggregationLevel)
+                    SetupFlowView(
+                        onComplete: { setupCompleted = true },
+                        onExploreSimulator: {
+                            useSimulator = true
+                            setupCompleted = true
+                        }
+                    )
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                Picker("Tab", selection: $selectedTab) {
-                    Text("Current").tag(0)
-                    Text("History").tag(1)
-                }
-                .pickerStyle(.segmented)
-                .padding(.horizontal, 18)
-                .padding(.top, 6)
-                .padding(.bottom, 0)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(.primary.opacity(0.08))
-                        .frame(height: 0.5)
+                if setupCompleted {
+                    Picker("Tab", selection: $selectedTab) {
+                        Text("Current").tag(0)
+                        Text("History").tag(1)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+                    .padding(.bottom, 0)
+                    .background(.ultraThinMaterial)
+                    .overlay(alignment: .top) {
+                        Rectangle()
+                            .fill(.primary.opacity(0.08))
+                            .frame(height: 0.5)
+                    }
                 }
             }
             .toolbar(.hidden, for: .navigationBar)
             .overlay(alignment: .top) {
-                HStack(spacing: 12) {
-                    Text("Hydrasense")
-                        .font(.system(size: 28, weight: .regular, design: .rounded))
+                if setupCompleted {
+                    HStack(spacing: 12) {
+                        Text("Hydrasense")
+                            .font(.system(size: 28, weight: .regular, design: .rounded))
+                            .foregroundStyle(.primary)
+                            .accessibilityAddTraits(.isHeader)
+
+                        Spacer(minLength: 8)
+
+                        StatusPill(
+                            text: useSimulator ? "Simulator" : "HealthKit",
+                            systemImage: useSimulator ? "sparkles" : "heart.fill",
+                            color: useSimulator ? .purple : .pink
+                        )
+
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Image(systemName: "gearshape")
+                                .font(.system(size: 17, weight: .medium))
+                                .frame(width: 36, height: 36)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                         .foregroundStyle(.primary)
-                        .accessibilityAddTraits(.isHeader)
-
-                    Spacer(minLength: 8)
-
-                    StatusPill(
-                        text: useSimulator ? "Simulator" : "HealthKit",
-                        systemImage: useSimulator ? "sparkles" : "heart.fill",
-                        color: useSimulator ? .purple : .pink
-                    )
-
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                            .font(.system(size: 17, weight: .medium))
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
+                        .accessibilityLabel("Settings")
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.primary)
-                    .accessibilityLabel("Settings")
-                }
-                .padding(.horizontal, 16)
-                .frame(height: 60)
-                .frame(maxWidth: .infinity)
-                .background(.ultraThinMaterial)
-                .overlay(alignment: .bottom) {
-                    Rectangle()
-                        .fill(.primary.opacity(0.08))
-                        .frame(height: 0.5)
+                    .padding(.horizontal, 16)
+                    .frame(height: 60)
+                    .frame(maxWidth: .infinity)
+                    .background(.ultraThinMaterial)
+                    .overlay(alignment: .bottom) {
+                        Rectangle()
+                            .fill(.primary.opacity(0.08))
+                            .frame(height: 0.5)
+                    }
                 }
             }
             .sheet(isPresented: $showSettings) {
@@ -1959,8 +1996,12 @@ struct ContentView: View {
                     statusText: $statusText,
                     useSimulator: $useSimulator,
                     showResetConfirm: $showResetConfirm,
-                    historyRangeRawValue: $historyRangeRawValue,
                     aggregationLevelRawValue: $aggregationLevelRawValue,
+                    reportedIllnessOrStress: $reportedIllnessOrStress,
+                    onReviewSetup: {
+                        showSettings = false
+                        setupCompleted = false
+                    },
                     onShowCSV: {
                         statusText = DataLogger.shared.exportPath()
                     },
@@ -1973,15 +2014,15 @@ struct ContentView: View {
                         NotificationManager.shared.sendDehydrationAlert(score: 99, level: .high)
                     },
                     onBuildBaseline: {
-                        statusText = "Building baseline from last 14 days..."
-                        healthKitManager.buildBaselineFromLastDays(days: 14) { newBaseline, daysUsed in
+                        statusText = "Building baseline from last 90 days..."
+                        healthKitManager.buildBaselineFromLastDays(days: 90) { newBaseline, daysUsed in
                             guard let newBaseline = newBaseline else {
                                 statusText = "Not enough Health data to build baseline."
                                 return
                             }
                             baseline = newBaseline
                             BaselineStore.shared.saveBaseline(baseline)
-                            let start = Calendar.current.date(byAdding: .day, value: -14, to: Date())!
+                            let start = Calendar.current.date(byAdding: .day, value: -90, to: Date())!
                             baselineStartDate = start
                             UserDefaults.standard.set(start, forKey: "hydrasense.baselineStart")
                             latestRisk = nil
@@ -1991,66 +2032,73 @@ struct ContentView: View {
                     onReadHealthKit: {
                         statusText = "Fetching vitals..."
                         healthKitManager.fetchLatestVitals { sample in
-                            DispatchQueue.main.async {
-                                guard let sample = sample else {
-                                    statusText = "No HealthKit samples found."
-                                    return
-                                }
-                                debugPrintSample(sample, tag: "HK Manual Read")
-                                heartRate = sample.heartRateBPM
-                                hrv = sample.hrvMS
-                                restingHeartRate = sample.restingHeartRateBPM
-                                if !isValidForML(sample) {
-                                    print("⚠️ sample fails sanity checks; skipping ML", sample)
-                                    mlOffProb = nil
-                                } else {
-                                    mlOffProb = MLPredictor.shared.offProbability(sample: sample)
-                                }
-                                debugMLText = mlOffProb == nil ? "ML: nil" : String(format: "ML: %.3f", mlOffProb!)
-                                print("📥 CoreML INPUTS",
-                                      "hr=\(sample.heartRateBPM)",
-                                      "hrv=\(sample.hrvMS)",
-                                      "rhr=\(sample.restingHeartRateBPM)")
-                                if let p = mlOffProb {
-                                    print("✅ CoreML output offProbability =", p)
-                                } else {
-                                    print("❌ CoreML output is NIL")
-                                }
-                                DataLogger.shared.append(sample: sample, label: "normal")
-                                baseline.add(sample: sample)
-                                BaselineStore.shared.saveBaseline(baseline)
-                                baselineStartDate = BaselineStore.shared.saveStartDateIfNeeded()
-                                HealthDataLogger.shared.updateLatest(sample: sample)
-                                if baselineComplete() {
-                                    let baseRisk = scorer.score(sample: sample, baseline: baseline, includeDetails: false)
-                                    let blended = blendedScore(zScore: baseRisk.score0to100, mlOffProb: mlOffProb)
-                                    let blendedRisk = HydrationRisk(
-                                        score0to100: blended,
-                                        level: blended < 35 ? .low : (blended < 70 ? .moderate : .high),
-                                        details: baseRisk.details
-                                    )
-                                    let improved = post.process(raw: blendedRisk, sample: sample)
-                                    recordScore(improved.score0to100)
-                                    lastCheckTime = Date()
-                                    latestRisk = improved
-                                    PhoneConnectivityManager.shared.sendRiskScore(
-                                        score: improved.score0to100,
-                                        riskLevel: improved.level.rawValue,
-                                        sampleDate: sample.timestamp,
-                                        isSimulator: false
-                                    )
-                                    statusText = "Scored"
-                                    if improved.level == .high {
-                                        diagLog.log("NOTIFY: level=high score=\(improved.score0to100)")
-                                        NotificationManager.shared.sendDehydrationAlert(
-                                            score: improved.score0to100,
-                                            level: improved.level
-                                        )
+                            guard let sample else {
+                                DispatchQueue.main.async { statusText = "No HealthKit samples found." }
+                                return
+                            }
+                            healthKitManager.fetchActivityContext(lastMinutes: 10) { activity in
+                                DispatchQueue.main.async {
+                                    lastActivity = activity
+                                    debugPrintSample(sample, tag: "HK Manual Read")
+                                    heartRate = sample.heartRateBPM
+                                    hrv = sample.hrvMS
+                                    restingHeartRate = sample.restingHeartRateBPM
+                                    if !isValidForML(sample) {
+                                        print("⚠️ sample fails sanity checks; skipping ML", sample)
+                                        mlOffProb = nil
+                                    } else {
+                                        mlOffProb = MLPredictor.shared.offProbability(sample: sample)
                                     }
-                                } else {
-                                    latestRisk = nil
-                                    PhoneConnectivityManager.shared.clearRiskScore(isSimulator: false)
-                                    statusText = "Baseline building… Day \(baselineDay())/14"
+                                    debugMLText = mlOffProb == nil ? "ML: nil" : String(format: "ML: %.3f", mlOffProb!)
+                                    print("📥 CoreML INPUTS",
+                                          "hr=\(sample.heartRateBPM)",
+                                          "hrv=\(sample.hrvMS)",
+                                          "rhr=\(sample.restingHeartRateBPM)")
+                                    if let p = mlOffProb {
+                                        print("✅ CoreML output offProbability =", p)
+                                    } else {
+                                        print("❌ CoreML output is NIL")
+                                    }
+                                    DataLogger.shared.append(sample: sample, label: "normal")
+                                    baseline.setIllnessOrStressReported(reportedIllnessOrStress, on: sample.timestamp)
+                                    baselineStartDate = BaselineStore.shared.saveStartDateIfNeeded()
+                                    HealthDataLogger.shared.updateLatest(sample: sample)
+                                    if baselineComplete() {
+                                        let baseRisk = scorer.score(sample: sample, baseline: baseline, activity: activity, includeDetails: false)
+                                        baseline.recordMathScore(baseRisk.score0to100, on: sample.timestamp)
+                                        baseline.add(sample: sample)
+                                        BaselineStore.shared.saveBaseline(baseline)
+                                        let blended = blendedScore(zScore: baseRisk.score0to100, mlOffProb: mlOffProb, activity: activity)
+                                        let blendedRisk = HydrationRisk(
+                                            score0to100: blended,
+                                            level: blended < 35 ? .low : (blended < 70 ? .moderate : .high),
+                                            details: baseRisk.details
+                                        )
+                                        let improved = post.process(raw: blendedRisk, sample: sample)
+                                        recordScore(improved.score0to100)
+                                        lastCheckTime = Date()
+                                        latestRisk = improved
+                                        PhoneConnectivityManager.shared.sendRiskScore(
+                                            score: improved.score0to100,
+                                            riskLevel: improved.level.rawValue,
+                                            sampleDate: sample.timestamp,
+                                            isSimulator: false
+                                        )
+                                        statusText = "Scored"
+                                        if improved.level == .high {
+                                            diagLog.log("NOTIFY: level=high score=\(improved.score0to100)")
+                                            NotificationManager.shared.sendDehydrationAlert(
+                                                score: improved.score0to100,
+                                                level: improved.level
+                                            )
+                                        }
+                                    } else {
+                                        baseline.add(sample: sample)
+                                        BaselineStore.shared.saveBaseline(baseline)
+                                        latestRisk = nil
+                                        PhoneConnectivityManager.shared.clearRiskScore(isSimulator: false)
+                                        statusText = "Building baseline… \(baselineDay())/10 valid days"
+                                    }
                                 }
                             }
                         }
@@ -2089,9 +2137,6 @@ struct ContentView: View {
                     refreshNow()
                 }
             }
-            .onReceive(uiTimer) { now in
-                uiNow = now
-            }
             .onReceive(healthPollTimer) { _ in
                 guard !useSimulator, isMonitoringActive else { return }
                 performPollTick(restartHealthKitStream: false)
@@ -2109,7 +2154,9 @@ struct ContentView: View {
                     }
                 }
                 loadScoreHistory()
-                backfillRiskScoreHistory()
+                if setupCompleted && !useSimulator {
+                    backfillRiskScoreHistory()
+                }
                 if !useSimulator && isMonitoringActive {
                     startLiveStream()
                 }
@@ -2137,6 +2184,11 @@ struct ContentView: View {
                     }
                 }
                 // Query keeps running in background — intentionally no stop here.
+            }
+            .onChange(of: setupCompleted) { _, completed in
+                if completed && !useSimulator {
+                    backfillRiskScoreHistory()
+                }
             }
             .onChange(of: useSimulator) { newValue in
                 PhoneConnectivityManager.shared.clearRiskScore(isSimulator: newValue)
@@ -2168,17 +2220,20 @@ enum AggregationLevel: String, CaseIterable, Identifiable {
 
 private struct HistoryView: View {
     let entries: [ScoreHistoryEntry]
-    let range: HistoryRange
     let aggregationLevel: AggregationLevel
 
-    @Environment(\.verticalSizeClass) private var verticalSizeClass
-    @State private var visibleDays = 90.0
-    @State private var initialVisibleDays = 90.0
-    @State private var scrollPosition = Date()
+    @AppStorage("hydrasense.historyStartDate") private var startTimestamp = Calendar.current.date(byAdding: .month, value: -2, to: Date())?.timeIntervalSince1970 ?? Date().timeIntervalSince1970
+    @AppStorage("hydrasense.historyEndDate") private var endTimestamp = Date().timeIntervalSince1970
+    @State private var showingDateRangePicker = false
+
+    private var rangeStart: Date { Calendar.current.startOfDay(for: Date(timeIntervalSince1970: startTimestamp)) }
+    private var rangeEnd: Date { Calendar.current.startOfDay(for: Date(timeIntervalSince1970: endTimestamp)) }
 
     private var filteredEntries: [ScoreHistoryEntry] {
-        entries
-            .filter { range.includes($0.date) }
+        let calendar = Calendar.current
+        let endExclusive = calendar.date(byAdding: .day, value: 1, to: rangeEnd) ?? rangeEnd
+        return entries
+            .filter { $0.date >= rangeStart && $0.date < endExclusive }
             .sorted { $0.date < $1.date }
     }
 
@@ -2220,21 +2275,29 @@ private struct HistoryView: View {
         }
     }
 
-    private var visibleMonthLabel: String {
-        let calendar = Calendar.current
-        let visibleEnd = calendar.date(byAdding: .second, value: Int(visibleDays * 86_400), to: scrollPosition) ?? scrollPosition
-        let startParts = calendar.dateComponents([.month, .year], from: scrollPosition)
-        let endParts = calendar.dateComponents([.month, .year], from: visibleEnd)
-        if startParts.month == endParts.month && startParts.year == endParts.year {
-            return scrollPosition.formatted(.dateTime.month(.wide).year())
-        }
+    private var selectedRangeLabel: String {
+        "\(rangeStart.formatted(date: .abbreviated, time: .omitted)) – \(rangeEnd.formatted(date: .abbreviated, time: .omitted))"
+    }
 
-        let startMonth = scrollPosition.formatted(.dateTime.month(.wide))
-        let endMonth = visibleEnd.formatted(.dateTime.month(.wide))
-        if startParts.year == endParts.year, let year = startParts.year {
-            return "\(startMonth) – \(endMonth) \(year)"
+    private var dateRangeControl: some View {
+        Button {
+            showingDateRangePicker = true
+        } label: {
+            HStack(spacing: 8) {
+                Image(systemName: "calendar")
+                    .font(.subheadline.weight(.semibold))
+                Text(selectedRangeLabel)
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                Image(systemName: "chevron.down")
+                    .font(.caption.weight(.bold))
+            }
+            .foregroundStyle(.blue)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
         }
-        return "\(scrollPosition.formatted(.dateTime.month(.wide).year())) – \(visibleEnd.formatted(.dateTime.month(.wide).year()))"
+        .buttonStyle(.plain)
     }
 
     var body: some View {
@@ -2252,6 +2315,8 @@ private struct HistoryView: View {
                         .foregroundStyle(.secondary)
                 }
                 .padding(.top, 62)
+
+                dateRangeControl
 
                 if let latest = displayedEntries.last {
                     HStack(spacing: 12) {
@@ -2290,24 +2355,7 @@ private struct HistoryView: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            HStack(spacing: 6) {
-                                zoomButton("Zoom out", systemImage: "minus.magnifyingglass", factor: 1.5)
-                                zoomButton("Zoom in", systemImage: "plus.magnifyingglass", factor: 1 / 1.5)
-                            }
                         }
-
-                        HStack(spacing: 8) {
-                            Image(systemName: "calendar")
-                                .font(.subheadline.weight(.semibold))
-                            Text(visibleMonthLabel)
-                                .font(.subheadline.weight(.semibold))
-                                .contentTransition(.numericText())
-                            Spacer()
-                        }
-                        .foregroundStyle(.blue)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 13, style: .continuous))
 
                         Chart {
                             ForEach(displayedEntries) { entry in
@@ -2327,6 +2375,7 @@ private struct HistoryView: View {
                             }
                         }
                         .chartYScale(domain: 0...100)
+                        .chartXScale(domain: rangeStart...(Calendar.current.date(byAdding: .day, value: 1, to: rangeEnd) ?? rangeEnd))
                         .chartXAxis {
                             AxisMarks(values: .automatic(desiredCount: 4)) { _ in
                                 AxisGridLine().foregroundStyle(.secondary.opacity(0.12))
@@ -2341,18 +2390,7 @@ private struct HistoryView: View {
                                 AxisValueLabel().font(.caption2)
                             }
                         }
-                        .chartScrollableAxes(.horizontal)
-                        .chartXVisibleDomain(length: visibleDays * 86_400)
-                        .chartScrollPosition(x: $scrollPosition)
-                        .frame(height: verticalSizeClass == .compact ? 240 : 330)
-                        .contentShape(Rectangle())
-                        .simultaneousGesture(
-                            MagnifyGesture()
-                                .onChanged { value in
-                                    visibleDays = min(365, max(14, initialVisibleDays / Double(value.magnification)))
-                                }
-                                .onEnded { _ in initialVisibleDays = visibleDays }
-                        )
+                        .frame(height: 310)
 
                         HStack(spacing: 14) {
                             riskLegend("Low", tint: .green)
@@ -2361,7 +2399,7 @@ private struct HistoryView: View {
                             Spacer(minLength: 0)
                         }
 
-                        Text("Swipe to browse · Pinch or use the zoom buttons")
+                        Text("Choose a date range above to focus the chart")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
@@ -2431,10 +2469,16 @@ private struct HistoryView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("History")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: aggregationLevel) { _, _ in
-            visibleDays = 90
-            initialVisibleDays = 90
-            scrollPosition = Date()
+        .sheet(isPresented: $showingDateRangePicker) {
+            HistoryDateRangeSheet(
+                startDate: rangeStart,
+                endDate: rangeEnd,
+                earliestDate: entries.map(\.date).min() ?? Date(),
+                onApply: { start, end in
+                    startTimestamp = start.timeIntervalSince1970
+                    endTimestamp = end.timeIntervalSince1970
+                }
+            )
         }
     }
 
@@ -2464,21 +2508,6 @@ private struct HistoryView: View {
         }
     }
 
-    private func zoomButton(_ label: String, systemImage: String, factor: Double) -> some View {
-        Button {
-            visibleDays = min(365, max(14, visibleDays * factor))
-            initialVisibleDays = visibleDays
-        } label: {
-            Image(systemName: systemImage)
-                .font(.subheadline.weight(.semibold))
-                .frame(width: 34, height: 34)
-                .background(.background.opacity(0.85), in: Circle())
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(.primary)
-        .accessibilityLabel(label)
-    }
-
     private func riskLegend(_ title: String, tint: Color) -> some View {
         HStack(spacing: 5) {
             Circle().fill(tint).frame(width: 7, height: 7)
@@ -2496,13 +2525,354 @@ private struct HistoryView: View {
 
 // MARK: - Supporting Views
 
+private struct SetupFlowView: View {
+    @StateObject private var healthKitManager = HealthKitManager()
+    @State private var healthStatus: String?
+    @State private var notificationStatus: String?
+    @State private var requestingHealth = false
+    @State private var requestingNotifications = false
+    @State private var needsNotificationSettings = false
+    @State private var healthDataConnected = false
+    @State private var healthKitUnavailable = false
+    @State private var notificationsEnabled = false
+    @AppStorage("hydrasense.healthAccessRequested") private var healthAccessRequested = false
+
+    let onComplete: () -> Void
+    let onExploreSimulator: () -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: "drop.fill")
+                        .font(.system(size: 24, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 52, height: 52)
+                        .background(LinearGradient(colors: [.cyan, .blue], startPoint: .topLeading, endPoint: .bottomTrailing), in: RoundedRectangle(cornerRadius: 17, style: .continuous))
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Hydrasense")
+                            .font(.title2.weight(.semibold))
+                        Text("Stay Ahead of Dehydration Daily.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.top, 24)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Get started")
+                        .font(.largeTitle.weight(.bold))
+                    Text("A few clear steps to connect your data and understand what Hydrasense can—and cannot—tell you.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                setupCard(title: "Connect Apple Health", symbol: "heart.text.square.fill", tint: .pink) {
+                    Text("Hydrasense can read heart rate, HRV, resting heart rate, steps, and active energy. Apple will show the permission choices, and you can change them later in Settings.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        requestingHealth = true
+                        healthKitUnavailable = false
+                        healthKitManager.requestAuthorization { success in
+                            requestingHealth = false
+                            healthDataConnected = false
+                            guard success else {
+                                healthKitUnavailable = true
+                                healthStatus = "HealthKit is unavailable here. You can still explore with Simulator mode."
+                                return
+                            }
+                            healthAccessRequested = true
+                            healthStatus = "Health permission step complete. Checking for available readings…"
+                            healthKitManager.fetchLatestVitals { sample in
+                                DispatchQueue.main.async {
+                                    healthDataConnected = sample != nil
+                                    healthStatus = sample != nil
+                                        ? "Health data connected. HydraSense can read heart rate, HRV, and resting heart rate."
+                                        : "The permission step is complete, but no complete set of readings is available yet. The simulator may not contain Health data; Apple also keeps individual read choices private."
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(
+                            requestingHealth ? "Opening Health permissions…" : (healthDataConnected ? "Health data connected" : (healthKitUnavailable ? "HealthKit unavailable" : (healthAccessRequested ? "Health request complete" : "Choose Health permissions"))),
+                            systemImage: healthDataConnected ? "checkmark.circle.fill" : (healthKitUnavailable ? "exclamationmark.circle" : "checkmark.shield")
+                        )
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(healthDataConnected ? .green : .blue)
+                    .disabled(requestingHealth)
+                    if let healthStatus {
+                        Text(healthStatus)
+                            .font(.caption)
+                            .foregroundColor(healthDataConnected ? .green : .secondary)
+                    }
+                }
+
+                setupCard(title: "Understand your score", symbol: "chart.xyaxis.line", tint: .blue) {
+                    Text("The 0–100 score compares heart rate, HRV, and resting heart rate with your personal baseline. Recent steps and active energy help account for exertion; an optional model may also contribute.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        scoreLevel("Low", range: "0–34", tint: .green)
+                        scoreLevel("Moderate", range: "35–69", tint: .orange)
+                        scoreLevel("High", range: "70–100", tint: .red)
+                    }
+                    Text("This is an estimate, not a direct hydration measurement or a medical diagnosis. These signals can change for many reasons, including activity, sleep, illness, or medication.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                setupCard(title: "Personal baseline", symbol: "calendar", tint: .indigo) {
+                    Text("Hydrasense compares a 14-day personal baseline with a slower 90-day reference. The short-term baseline needs 10 valid days; until then, the long-term reference is used when available.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+
+                setupCard(title: "Notifications (optional)", symbol: "bell.badge.fill", tint: .orange) {
+                    Text("Allow notifications if you want an alert when the app detects a high risk score. You can use Hydrasense without them.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        checkOrRequestNotifications()
+                    } label: {
+                        Label(
+                            requestingNotifications ? "Checking…" : (notificationsEnabled ? "Notifications enabled" : "Enable notifications"),
+                            systemImage: notificationsEnabled ? "checkmark.circle.fill" : "bell"
+                        )
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(notificationsEnabled ? .green : .blue)
+                    .disabled(requestingNotifications)
+                    if let notificationStatus {
+                        Text(notificationStatus)
+                            .font(.caption)
+                            .foregroundColor(notificationsEnabled ? .green : .secondary)
+                    }
+                    if needsNotificationSettings {
+                        Button("Open iOS Settings") {
+                            guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+                            UIApplication.shared.open(url)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .frame(maxWidth: 620, alignment: .leading)
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 20)
+        }
+        .background(Color(uiColor: .systemGroupedBackground))
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
+                Button(action: onComplete) {
+                    Text("Continue to Hydrasense")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(PrimaryButtonStyle())
+
+                Button("Explore Simulator", action: onExploreSimulator)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.blue)
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            .background(.ultraThinMaterial)
+        }
+        .onAppear {
+            refreshNotificationStatus()
+        }
+    }
+
+    private func checkOrRequestNotifications() {
+        requestingNotifications = true
+        NotificationManager.shared.authorizationStatus { currentStatus in
+            switch currentStatus {
+            case .notDetermined:
+                NotificationManager.shared.requestAuthorization { granted in
+                    requestingNotifications = false
+                    notificationsEnabled = granted
+                    needsNotificationSettings = !granted
+                    notificationStatus = granted
+                        ? "Notifications are enabled."
+                        : "Notifications were declined. iOS will not show the prompt again; enable them in Settings if you change your mind."
+                }
+            case .denied:
+                requestingNotifications = false
+                notificationsEnabled = false
+                needsNotificationSettings = true
+                notificationStatus = "Notifications are currently off. iOS saves this choice and won’t show the prompt again."
+            case .authorized, .provisional, .ephemeral:
+                requestingNotifications = false
+                notificationsEnabled = true
+                needsNotificationSettings = false
+                notificationStatus = "Notifications are enabled."
+            @unknown default:
+                requestingNotifications = false
+                notificationsEnabled = false
+                needsNotificationSettings = true
+                notificationStatus = "Check notification access in iOS Settings."
+            }
+        }
+    }
+
+    private func refreshNotificationStatus() {
+        NotificationManager.shared.authorizationStatus { currentStatus in
+            switch currentStatus {
+            case .authorized, .provisional, .ephemeral:
+                notificationsEnabled = true
+                needsNotificationSettings = false
+                notificationStatus = "Notifications are enabled."
+            case .denied:
+                notificationsEnabled = false
+                needsNotificationSettings = true
+                notificationStatus = "Notifications are off. You can enable them in iOS Settings."
+            case .notDetermined:
+                notificationsEnabled = false
+                needsNotificationSettings = false
+            @unknown default:
+                notificationsEnabled = false
+                needsNotificationSettings = true
+                notificationStatus = "Check notification access in iOS Settings."
+            }
+        }
+    }
+
+    private func setupCard<Content: View>(
+        title: String,
+        symbol: String,
+        tint: Color,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label(title, systemImage: symbol)
+                .font(.headline)
+                .foregroundStyle(tint)
+            content()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+        .background(.background, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(.primary.opacity(0.06), lineWidth: 1)
+        }
+    }
+
+    private func scoreLevel(_ title: String, range: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption.weight(.semibold)).foregroundStyle(tint)
+            Text(range).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(9)
+        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+private struct HistoryDateRangeSheet: View {
+    private enum Endpoint: String, CaseIterable, Identifiable {
+        case start = "Start"
+        case end = "End"
+        var id: String { rawValue }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var selecting: Endpoint = .start
+    @State private var startDate: Date
+    @State private var endDate: Date
+    private let earliestDate: Date
+    let onApply: (Date, Date) -> Void
+
+    init(startDate: Date, endDate: Date, earliestDate: Date, onApply: @escaping (Date, Date) -> Void) {
+        let calendar = Calendar.current
+        let today = calendar.startOfDay(for: Date())
+        let safeEnd = min(calendar.startOfDay(for: endDate), today)
+        let safeStart = min(calendar.startOfDay(for: startDate), safeEnd)
+        _startDate = State(initialValue: safeStart)
+        _endDate = State(initialValue: safeEnd)
+        self.earliestDate = min(calendar.startOfDay(for: earliestDate), safeStart)
+        self.onApply = onApply
+    }
+
+    private var activeDate: Binding<Date> {
+        Binding(
+            get: { selecting == .start ? startDate : endDate },
+            set: { newDate in
+                let day = Calendar.current.startOfDay(for: newDate)
+                if selecting == .start {
+                    startDate = min(day, endDate)
+                } else {
+                    endDate = max(day, startDate)
+                }
+            }
+        )
+    }
+
+    private var allowedDates: ClosedRange<Date> {
+        if selecting == .start {
+            return min(earliestDate, endDate)...endDate
+        }
+        return startDate...Calendar.current.startOfDay(for: Date())
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 16) {
+                Picker("Choose date", selection: $selecting) {
+                    ForEach(Endpoint.allCases) { endpoint in
+                        Text(endpoint.rawValue).tag(endpoint)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                DatePicker(
+                    selecting == .start ? "Start date" : "End date",
+                    selection: activeDate,
+                    in: allowedDates,
+                    displayedComponents: .date
+                )
+                .datePickerStyle(.graphical)
+                .labelsHidden()
+
+                Text("\(startDate.formatted(date: .abbreviated, time: .omitted)) – \(endDate.formatted(date: .abbreviated, time: .omitted))")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 12)
+            .navigationTitle("Choose date range")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Apply") {
+                        onApply(startDate, endDate)
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.large])
+    }
+}
+
 private struct SettingsSheet: View {
     @Binding var showSettings: Bool
     @Binding var statusText: String
     @Binding var useSimulator: Bool
     @Binding var showResetConfirm: Bool
-    @Binding var historyRangeRawValue: String
     @Binding var aggregationLevelRawValue: String
+    @Binding var reportedIllnessOrStress: Bool
+    let onReviewSetup: () -> Void
 
     let onShowCSV: () -> Void
     let onCheckCSV: () -> Void
@@ -2522,20 +2892,26 @@ private struct SettingsSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("Personal baseline") {
+                    Toggle("Reported illness or stress", isOn: $reportedIllnessOrStress)
+                    Text("While enabled, the score relies more on the long-term baseline and pauses short-term baseline updates. After turning it off, the blend returns to normal over two days.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("History") {
-                    Picker("Show history from", selection: $historyRangeRawValue) {
-                        ForEach(HistoryRange.allCases) { range in
-                            Text(range.rawValue).tag(range.rawValue)
-                        }
-                    }
                     Picker("Show", selection: $aggregationLevelRawValue) {
                         ForEach(AggregationLevel.allCases) { level in
                             Text(level.rawValue).tag(level.rawValue)
                         }
                     }
-                    Text("Repeated consecutive scores are combined in All Entries. Daily and weekly views show averages.")
+                    Text("Choose the graph's date range from the calendar control in History. Repeated consecutive scores are combined in All Entries; daily and weekly views show averages.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("About") {
+                    Button("Setup & score guide", action: onReviewSetup)
                 }
 
                 Section("Data") {
@@ -2548,7 +2924,7 @@ private struct SettingsSheet: View {
                 }
 
                 Section("Important") {
-                    Button("Build Baseline from HealthKit (Last 14 Days)", action: onBuildBaseline)
+                    Button("Build Baseline from HealthKit (Last 90 Days)", action: onBuildBaseline)
                     Button("Read HealthKit (Real) → Score", action: onReadHealthKit)
                     Button("Force Backfill Risk Score History", action: onBackfillHistory)
                     Button(role: .destructive) {
