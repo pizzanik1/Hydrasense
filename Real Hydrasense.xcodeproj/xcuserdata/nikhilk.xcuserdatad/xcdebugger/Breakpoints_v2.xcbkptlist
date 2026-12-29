@@ -16,7 +16,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "105"
             endingLineNumber = "105"
-            landmarkName = "score(sample:baseline:includeDetails:)"
+            landmarkName = "score(sample:baseline:activity:includeDetails:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
@@ -32,7 +32,7 @@
             endingColumnNumber = "9223372036854775807"
             startingLineNumber = "110"
             endingLineNumber = "110"
-            landmarkName = "score(sample:baseline:includeDetails:)"
+            landmarkName = "score(sample:baseline:activity:includeDetails:)"
             landmarkType = "7">
          </BreakpointContent>
       </BreakpointProxy>
