@@ -12,10 +12,13 @@ struct ActivityContext {
     let steps: Double
     let activeEnergyKcal: Double
 
-    /// Very simple classifier: “active recently” if either is above threshold.
-    /// Tune if you want.
-    var isActive: Bool {
-        steps >= 20 || activeEnergyKcal >= 8
+    /// Relative recent exertion (0...1), normalized for the measurement window.
+    /// Steps and active energy are contextual signals, not direct hydration measurements.
+    var exertionLevel: Double {
+        let minutes = max(Double(windowMinutes), 1)
+        let stepRate = max(steps, 0) / minutes / 20.0
+        let energyRate = max(activeEnergyKcal, 0) / minutes / 2.0
+        return min(max(max(stepRate, energyRate), 0), 1)
     }
 
     var summary: String {

@@ -11,16 +11,29 @@ final class NotificationManager: NSObject, UNUserNotificationCenterDelegate {
     static let shared = NotificationManager()
     private override init() { super.init() }
 
-    /// Call ONCE at app launch
+    /// Install the notification delegate without showing a permission prompt at launch.
     func configure() {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
+    }
 
-        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+    func requestAuthorization(completion: @escaping (Bool) -> Void) {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
             if let error = error {
                 print("🔔 Notification permission error:", error)
             } else {
                 print("🔔 Notifications granted:", granted)
+            }
+            DispatchQueue.main.async {
+                completion(granted)
+            }
+        }
+    }
+
+    func authorizationStatus(completion: @escaping (UNAuthorizationStatus) -> Void) {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            DispatchQueue.main.async {
+                completion(settings.authorizationStatus)
             }
         }
     }
